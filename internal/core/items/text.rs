@@ -1146,6 +1146,8 @@ pub struct TextInput {
     pressed: Cell<u8>,
     undo_items: Cell<SharedVector<UndoItem>>,
     redo_items: Cell<SharedVector<UndoItem>>,
+    /// What the Tab key types; empty (the default) leaves Tab to move focus.
+    pub tab_text: Property<SharedString>,
     /// Mirror of `text` as of the last internal edit. Used by the change handler installed
     /// in `init` to tell internal edits apart from external assignments to the public `text`
     /// property, so that only the latter realign the cursor/anchor offsets and undo stack.
@@ -1422,6 +1424,22 @@ impl Item for TextInput {
                     && self.single_line()
                 {
                     Self::FIELD_OFFSETS.accepted().apply_pin(self).call(&());
+                    return KeyEventResult::EventAccepted;
+                }
+
+                // `tab-text`: Tab types it (an editor's indent) instead of moving focus,
+                // as an ordinary edit, so undo covers it. Tab with a modifier (Shift+Tab
+                // included) still moves focus.
+                if event.key_event.text.chars().eq([key_codes::Tab])
+                    && !self.read_only()
+                    && !self.tab_text().is_empty()
+                    && !(event.key_event.modifiers.shift
+                        || event.key_event.modifiers.control
+                        || event.key_event.modifiers.alt
+                        || event.key_event.modifiers.meta)
+                {
+                    let tab = self.tab_text();
+                    self.insert(&tab, window_adapter, self_rc);
                     return KeyEventResult::EventAccepted;
                 }
 
