@@ -667,9 +667,12 @@ impl SharedBackendData {
         let mut result = Ok(());
         while let Some(window_weak) = inactive_windows.pop() {
             let Some(window) = window_weak.upgrade() else { continue };
-            // A Wayland window is mapped as soon as it exists, and task bars list one that never gets
-            // content, so a hidden one waits: showing it registers it here again.
-            if self.is_wayland && matches!(window.visibility(), WindowVisibility::Hidden) {
+            // A hidden window waits: showing it registers it here again. On Wayland a window is
+            // mapped as soon as it exists, and task bars list one that never gets content.
+            // Everywhere else (Clockworks fork) creating every hidden window up front costs a
+            // native window and a renderer each at startup, and one failure among them ends the
+            // event loop before the visible windows exist -- 1.17 created none of them either.
+            if matches!(window.visibility(), WindowVisibility::Hidden) {
                 continue;
             }
             if let Err(err) = window.ensure_window(event_loop) {
