@@ -9,7 +9,7 @@ use i_slint_core::partial_renderer::DirtyRegion;
 use i_slint_core::platform::PlatformError;
 use i_slint_core::renderer::DrawOutcome;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -49,6 +49,41 @@ pub struct WGPUSurface {
     textures_to_transition_for_sampling: RefCell<Vec<wgpu::Texture>>,
     pub(crate) backend: Backend,
     alpha_modes: Vec<wgpu::CompositeAlphaMode>,
+    /// `surface_config` hasn't been applied to `surface` yet: the last `configure` failed
+    /// (see [`configure_surface`]), so `render` tries it again before drawing.
+    needs_configure: Cell<bool>,
+}
+
+/// Configures `surface`, retrying a few times on a validation error. Returns the last
+/// error if every attempt failed.
+///
+/// `Surface::configure` waits for the device's queue to go idle, then fails with "Failed to
+/// wait for GPU to come idle before reconfiguring the Surface" if the queue isn't empty —
+/// which happens whenever another thread submits to the same device in between. Windows
+/// share one device, and an application that renders on that device from its own thread
+/// (through `GraphicsAPI::WGPU30`) can submit at any moment, so a live resize races it.
+/// Outside an error scope wgpu's default handler turns that error into a panic. The scope
+/// is thread-local, so it only catches errors from this thread. A retry almost always
+/// succeeds, as the other thread's submission is short.
+fn configure_surface(
+    device: &wgpu::Device,
+    surface: &wgpu::Surface<'static>,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<(), wgpu::Error> {
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 1;
+    loop {
+        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        surface.configure(device, config);
+        let Some(err) = spin_on::spin_on(error_scope.pop()) else {
+            return Ok(());
+        };
+        if attempt == ATTEMPTS {
+            return Err(err);
+        }
+        attempt += 1;
+        std::thread::yield_now();
+    }
 }
 
 /// The alpha mode to composite the surface with: a translucent one when the window is
@@ -124,9 +159,7 @@ impl WGPUSurface {
         // it is supported everywhere.
         surface_config.present_mode = wgpu::PresentMode::AutoVsync;
 
-        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        surface.configure(device, &surface_config);
-        if let Some(e) = spin_on::spin_on(error_scope.pop()) {
+        if let Err(e) = configure_surface(device, &surface, &surface_config) {
             return Err(PlatformError::from(format!("Error configuring WGPU surface: {e}")));
         }
 
@@ -144,7 +177,30 @@ impl WGPUSurface {
             textures_to_transition_for_sampling: RefCell::new(Vec::new()),
             backend,
             alpha_modes: swapchain_capabilities.alpha_modes,
+            needs_configure: Cell::new(false),
         })
+    }
+
+    /// Applies `config` to `surface` (see [`configure_surface`]). On failure the error is
+    /// logged and `render` tries again before its next frame. Returns whether it worked.
+    fn configure(
+        &self,
+        surface: &wgpu::Surface<'static>,
+        config: &wgpu::SurfaceConfiguration,
+    ) -> bool {
+        match configure_surface(&self.wgpu.device, surface, config) {
+            Ok(()) => {
+                self.needs_configure.set(false);
+                true
+            }
+            Err(err) => {
+                i_slint_core::debug_log!(
+                    "Skia renderer: configuring the WGPU surface failed, retrying on the next frame: {err}"
+                );
+                self.needs_configure.set(true);
+                false
+            }
+        }
     }
 
     pub(crate) fn new_offscreen(
@@ -163,6 +219,7 @@ impl WGPUSurface {
             textures_to_transition_for_sampling: RefCell::new(Vec::new()),
             backend,
             alpha_modes: vec![],
+            needs_configure: Cell::new(false),
         }
     }
 
@@ -406,7 +463,7 @@ impl crate::Surface for WGPUSurface {
         surface_config.width = size.width;
         surface_config.height = size.height;
 
-        surface.configure(&self.wgpu.device, surface_config);
+        self.configure(surface, surface_config);
         Ok(())
     }
 
@@ -426,6 +483,13 @@ impl crate::Surface for WGPUSurface {
             return Err("WGPUSurface::render() called on offscreen surface".into());
         };
 
+        // A failed `configure` (see `configure_surface`) left the surface on its old
+        // configuration. Try again now; until it works there's no frame to draw, so ask
+        // for another redraw rather than present at the wrong size.
+        if self.needs_configure.get() && !self.configure(surface, surface_config) {
+            return Ok(DrawOutcome::Skipped);
+        }
+
         let gr_context = &mut self.gr_context.borrow_mut();
 
         let frame = match surface.get_current_texture() {
@@ -444,7 +508,9 @@ impl crate::Surface for WGPUSurface {
                 // dropped before a new `Surface` is made"), panicking on the first frame on
                 // Wayland. Drop it first. (`Outdated`/`Lost` carry nothing → no-op.)
                 drop(stale);
-                surface.configure(&self.wgpu.device, surface_config);
+                if !self.configure(surface, surface_config) {
+                    return Ok(DrawOutcome::Skipped);
+                }
                 match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t) => t,
                     _ => return Ok(DrawOutcome::Occluded),
@@ -613,7 +679,7 @@ impl crate::Surface for WGPUSurface {
         };
         if surface_config.alpha_mode != mode {
             surface_config.alpha_mode = mode;
-            surface.configure(&self.wgpu.device, surface_config);
+            self.configure(surface, surface_config);
         }
         Ok(())
     }
